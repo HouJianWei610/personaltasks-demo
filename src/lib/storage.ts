@@ -514,19 +514,20 @@ export function parseImportData(raw: string): ValidationResult {
 export interface StoredDataResult {
   data: AppData
   recovered: boolean
+  recoveryRaw: string | null
 }
 
 export function parseStoredDataWithStatus(raw: string | null, fallback: AppData = createSampleData()): StoredDataResult {
-  if (!raw) return { data: fallback, recovered: false }
+  if (!raw) return { data: fallback, recovered: false, recoveryRaw: null }
   let parsed: unknown
   try {
     parsed = JSON.parse(raw)
   } catch {
-    return { data: fallback, recovered: true }
+    return { data: fallback, recovered: true, recoveryRaw: raw }
   }
   const result = validateAppData(parsed, true)
-  if (!result.ok) return { data: fallback, recovered: true }
-  return { data: result.data, recovered: false }
+  if (!result.ok) return { data: fallback, recovered: true, recoveryRaw: raw }
+  return { data: result.data, recovered: false, recoveryRaw: null }
 }
 
 export function parseStoredData(raw: string | null, fallback: AppData = createSampleData()): AppData {
@@ -536,7 +537,13 @@ export function parseStoredData(raw: string | null, fallback: AppData = createSa
 export function loadDataWithStatus(): StoredDataResult {
   const raw = localStorage.getItem(STORAGE_KEY)
   const result = parseStoredDataWithStatus(raw)
-  if (result.recovered && raw) localStorage.setItem(RECOVERY_KEY, raw)
+  if (result.recovered && raw) {
+    try {
+      localStorage.setItem(RECOVERY_KEY, raw)
+    } catch {
+      // Keep the original payload in memory via recoveryRaw so it can still be exported.
+    }
+  }
   return result
 }
 

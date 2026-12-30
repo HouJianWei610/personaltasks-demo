@@ -473,7 +473,7 @@ function App() {
               <span><strong>本地数据无法读取，已安全载入示例状态</strong><small>原始内容已隔离保存，示例状态不会覆盖损坏备份。</small></span>
               <div className="recovery-actions">
                 <button className="text-button" onClick={() => {
-                  const raw = localStorage.getItem('personal-tasks:recovery:raw')
+                  const raw = store.recoveryRaw ?? localStorage.getItem('personal-tasks:recovery:raw')
                   if (!raw) return
                   const url = URL.createObjectURL(new Blob([raw], { type: 'application/json' }))
                   const anchor = document.createElement('a')

@@ -49,8 +49,40 @@ function stableStringify(value: unknown): string {
   return JSON.stringify(value) ?? 'null'
 }
 
+function canonicalTaskForCompare(task: Task): unknown {
+  return {
+    ...task,
+    tagIds: [...task.tagIds].sort(),
+    subtasks: task.subtasks ?? [],
+    reminders: task.reminders ?? [],
+    version: task.version ?? 1,
+    spawnedTaskId: task.spawnedTaskId ?? null,
+    recurrenceSourceId: task.recurrenceSourceId ?? null,
+  }
+}
+
+function canonicalDataForCompare(data: AppData): unknown {
+  return {
+    ...data,
+    tasks: [...data.tasks].sort((left, right) => left.id.localeCompare(right.id)).map(canonicalTaskForCompare),
+    projects: [...data.projects].sort((left, right) => left.id.localeCompare(right.id)),
+    tags: [...data.tags].sort((left, right) => left.id.localeCompare(right.id)),
+    taskTombstones: [...(data.taskTombstones ?? [])].sort((left, right) => left.id.localeCompare(right.id)),
+    projectTombstones: [...(data.projectTombstones ?? [])].sort((left, right) => left.id.localeCompare(right.id)),
+    tagTombstones: [...(data.tagTombstones ?? [])].sort((left, right) => left.id.localeCompare(right.id)),
+    taskConflicts: [...(data.taskConflicts ?? [])]
+      .sort((left, right) => left.taskId.localeCompare(right.taskId))
+      .map((conflict) => ({
+        taskId: conflict.taskId,
+        local: canonicalTaskForCompare(conflict.local),
+        remote: canonicalTaskForCompare(conflict.remote),
+        detectedAt: conflict.detectedAt,
+      })),
+  }
+}
+
 export function isSameAppData(left: AppData, right: AppData): boolean {
-  return stableStringify(left) === stableStringify(right)
+  return stableStringify(canonicalDataForCompare(left)) === stableStringify(canonicalDataForCompare(right))
 }
 
 function recordVersion(record: SyncRecord): number {
@@ -92,10 +124,7 @@ function mergeById<T extends SyncRecord>(
     const sameVersion = recordVersion(local) === recordVersion(remote)
     if (sameVersion) {
       conflict = true
-      if (onDiverge) {
-        onDiverge(local, remote)
-        continue
-      }
+      onDiverge?.(local, remote)
     }
     const comparison = compareRecords(local, remote)
     if (comparison < 0) {
@@ -115,15 +144,19 @@ function mergeTombstones(local: Tombstone[] = [], remote: Tombstone[] = []): { i
 
 function mergeTaskConflicts(local: TaskConflict[] = [], remote: TaskConflict[] = []): TaskConflict[] {
   const byTaskId = new Map<string, TaskConflict>()
-  for (const conflict of local) byTaskId.set(conflict.taskId, conflict)
-  for (const conflict of remote) {
+  const remember = (conflict: TaskConflict) => {
     const existing = byTaskId.get(conflict.taskId)
     if (!existing) {
       byTaskId.set(conflict.taskId, conflict)
-    } else if (stableStringify(conflict) !== stableStringify(existing) && conflict.detectedAt > existing.detectedAt) {
+      return
+    }
+    if (stableStringify(conflict) === stableStringify(existing)) return
+    if (stableStringify(conflict) > stableStringify(existing)) {
       byTaskId.set(conflict.taskId, conflict)
     }
   }
+  local.forEach(remember)
+  remote.forEach(remember)
   return [...byTaskId.values()]
 }
 
@@ -162,9 +195,9 @@ function sanitizeReferences(data: AppData): AppData {
 }
 
 export function mergeRemoteData(local: AppData, remote: AppData): { data: AppData; conflict: boolean; conflicts: TaskConflict[] } {
-  const detectedAt = new Date().toISOString()
   const detectedConflicts: TaskConflict[] = []
   const taskResult = mergeById(local.tasks, remote.tasks, (localTask, remoteTask) => {
+    const detectedAt = localTask.updatedAt >= remoteTask.updatedAt ? localTask.updatedAt : remoteTask.updatedAt
     detectedConflicts.push({ taskId: localTask.id, local: localTask, remote: remoteTask, detectedAt })
   })
   const projectResult = mergeById(local.projects, remote.projects)
@@ -287,14 +320,23 @@ function formatReminderTime(timestamp: string): string {
   }).format(new Date(timestamp))
 }
 
+interface ReminderDeliveryPlan {
+  taskId: string
+  taskTitle: string
+  reminderId: string
+  message: string
+  late: boolean
+  wantsBrowser: boolean
+  sentAt: string
+}
+
 function deliverDueReminders(
   current: AppData,
   now: Date,
-  browserAllowed: boolean,
-): { data: AppData; notices: ReminderNotice[] } | null {
+): { data: AppData; deliveries: ReminderDeliveryPlan[] } | null {
   const nowMs = now.getTime()
   const timestamp = now.toISOString()
-  const notices: ReminderNotice[] = []
+  const deliveries: ReminderDeliveryPlan[] = []
   let changed = false
 
   const tasks = current.tasks.map((task) => {
@@ -325,21 +367,9 @@ function deliverDueReminders(
     const lateOnly = timelyDue.length === 0
     const primary = (lateOnly ? due : timelyDue)[0]
     const wantsBrowser = (lateOnly ? due : timelyDue).some((reminder) => reminder.channel === 'browser')
-    let browserSent = false
     const message = lateOnly
       ? `提醒已超过 30 分钟，改为站内汇总提醒：${task.title}（原定 ${formatReminderTime(primary.remindAt)}）`
       : `任务提醒：${task.title}（${formatReminderTime(primary.remindAt)}）`
-    if (!lateOnly && wantsBrowser && browserAllowed && !recentSent && typeof window !== 'undefined' && 'Notification' in window) {
-      try {
-        const NotificationConstructor = window.Notification
-        if (NotificationConstructor.permission === 'granted') {
-          new NotificationConstructor(task.title, { body: message, tag: `reminder-${task.id}` })
-          browserSent = true
-        }
-      } catch {
-        browserSent = false
-      }
-    }
     const dueIds = new Set(due.map((reminder) => reminder.id))
     const updatedReminders = reminders.map((reminder) => {
       if (!dueIds.has(reminder.id)) return reminder
@@ -350,20 +380,20 @@ function deliverDueReminders(
         sentAt: late ? null : timestamp,
       }
     })
-    notices.push({
-      id: `notice_${task.id}_${primary.id}_${timestamp}`,
+    deliveries.push({
       taskId: task.id,
       taskTitle: task.title,
+      reminderId: primary.id,
       message,
-      channel: browserSent ? 'browser' : 'in_app',
       late: lateOnly,
+      wantsBrowser: !lateOnly && wantsBrowser,
       sentAt: timestamp,
     })
     return { ...task, reminders: updatedReminders }
   })
 
   if (!changed) return null
-  return { data: { ...current, tasks }, notices }
+  return { data: { ...current, tasks }, deliveries }
 }
 
 export function useTaskStore() {
@@ -372,6 +402,7 @@ export function useTaskStore() {
   const lastToggleRef = useRef(new Map<string, number>())
   const [data, setData] = useState<AppData>(initialLoad.data)
   const [recoveryNotice, setRecoveryNotice] = useState(initialLoad.recovered)
+  const [recoveryRaw, setRecoveryRaw] = useState(initialLoad.recoveryRaw)
   const [storageError, setStorageError] = useState('')
   const [remoteNotice, setRemoteNotice] = useState('')
   const [reminderNotices, setReminderNotices] = useState<ReminderNotice[]>([])
@@ -395,15 +426,44 @@ export function useTaskStore() {
 
   function checkReminders(now = new Date()): ReminderNotice[] {
     const current = dataRef.current
+    const result = deliverDueReminders(current, now)
+    if (!result) return []
+    if (!commit(result.data)) return []
     const browserAllowed = current.notificationsEnabled
       && typeof window !== 'undefined'
       && 'Notification' in window
       && window.Notification.permission === 'granted'
-    const result = deliverDueReminders(current, now, browserAllowed)
-    if (!result) return []
-    if (!commit(result.data)) return []
-    setReminderNotices((previous) => [...previous, ...result.notices])
-    return result.notices
+    const notices: ReminderNotice[] = []
+    for (const delivery of result.deliveries) {
+      let browserSent = false
+      if (delivery.wantsBrowser && browserAllowed && typeof window !== 'undefined' && 'Notification' in window) {
+        try {
+          const NotificationConstructor = window.Notification
+          if (NotificationConstructor.permission === 'granted') {
+            new NotificationConstructor(delivery.taskTitle, {
+              body: delivery.message,
+              tag: `reminder-${delivery.taskId}`,
+            })
+            browserSent = true
+          }
+        } catch {
+          browserSent = false
+        }
+      }
+      notices.push({
+        id: `notice_${delivery.taskId}_${delivery.reminderId}_${delivery.sentAt}`,
+        taskId: delivery.taskId,
+        taskTitle: delivery.taskTitle,
+        message: delivery.message,
+        channel: browserSent ? 'browser' : 'in_app',
+        late: delivery.late,
+        sentAt: delivery.sentAt,
+      })
+    }
+    if (notices.length > 0) {
+      setReminderNotices((previous) => [...previous, ...notices])
+    }
+    return notices
   }
 
   const reminderScanRef = useRef(checkReminders)
@@ -441,13 +501,32 @@ export function useTaskStore() {
         return
       }
       const merged = mergeRemoteData(dataRef.current, remote)
-      if (isSameAppData(merged.data, dataRef.current)) return
-      dataRef.current = merged.data
-      setData(merged.data)
-      if (merged.conflict) {
-        setRemoteNotice('检测到同一任务的并发修改冲突。已保留确定性的较新版本，请检查任务后继续。')
-      } else {
-        setRemoteNotice('已合并另一个标签页的更新。')
+      if (!isSameAppData(merged.data, dataRef.current)) {
+        dataRef.current = merged.data
+        setData(merged.data)
+        if (merged.conflict) {
+          setRemoteNotice('检测到同一任务的并发修改冲突。请检查冲突条并选择要保留的版本。')
+        } else {
+          setRemoteNotice('已合并另一个标签页的更新。')
+        }
+      }
+      if (isSameAppData(merged.data, remote)) return
+      let storedData: AppData | null = null
+      try {
+        const storedRaw = localStorage.getItem(STORAGE_KEY)
+        if (storedRaw) {
+          const stored = parseStoredDataWithStatus(storedRaw)
+          if (!stored.recovered) storedData = stored.data
+        }
+      } catch {
+        storedData = null
+      }
+      if (storedData && isSameAppData(merged.data, storedData)) return
+      try {
+        saveData(merged.data)
+        setStorageError('')
+      } catch {
+        setStorageError('合并了另一个标签页的更新，但结果未能写回浏览器存储。请导出备份并释放存储空间后重试。')
       }
     }
     window.addEventListener('storage', onStorage)
@@ -860,24 +939,24 @@ export function useTaskStore() {
     })
   }
 
-  function setTheme(theme: Theme): void {
-    mutate((current) => ({ ...current, theme }))
+  function setTheme(theme: Theme): boolean {
+    return mutate((current) => ({ ...current, theme }))
   }
 
-  function setNotifications(enabled: boolean): void {
-    mutate((current) => ({ ...current, notificationsEnabled: enabled }))
+  function setNotifications(enabled: boolean): boolean {
+    return mutate((current) => ({ ...current, notificationsEnabled: enabled }))
   }
 
-  function setSelectedProject(id: string | null): void {
-    mutate((current) => ({ ...current, selectedProjectId: id }))
+  function setSelectedProject(id: string | null): boolean {
+    return mutate((current) => ({ ...current, selectedProjectId: id }))
   }
 
-  function dismissOnboarding(): void {
-    mutate((current) => ({ ...current, onboardingDismissed: true }))
+  function dismissOnboarding(): boolean {
+    return mutate((current) => ({ ...current, onboardingDismissed: true }))
   }
 
-  function removeSamples(): void {
-    mutate((current) => ({
+  function removeSamples(): boolean {
+    return mutate((current) => ({
       ...current,
       tasks: current.tasks.filter((task) => !task.isSample),
       onboardingDismissed: true,
@@ -896,12 +975,17 @@ export function useTaskStore() {
   }
 
   function dismissRecovery(): void {
-    localStorage.removeItem(RECOVERY_KEY)
+    try {
+      localStorage.removeItem(RECOVERY_KEY)
+    } catch {
+      // Ignore cleanup failure; the in-memory recovery copy is still cleared below.
+    }
+    setRecoveryRaw(null)
     setRecoveryNotice(false)
   }
 
-  function setPriority(id: string, priority: Priority): void {
-    updateTask(id, { priority })
+  function setPriority(id: string, priority: Priority): boolean {
+    return updateTask(id, { priority })
   }
 
   function dismissReminderNotice(id: string): void {
@@ -911,6 +995,7 @@ export function useTaskStore() {
   return {
     data,
     recoveryNotice,
+    recoveryRaw,
     storageError,
     remoteNotice,
     reminderNotices,

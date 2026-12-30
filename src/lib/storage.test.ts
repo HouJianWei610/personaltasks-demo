@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   createSampleData,
   loadDataWithStatus,
@@ -142,5 +142,22 @@ describe('corrupted stored data recovery', () => {
     const badTimestamp = JSON.parse(JSON.stringify(source)) as { tasks: Array<Record<string, unknown>> }
     badTimestamp.tasks[0].updatedAt = 'not-a-time'
     expect(parseStoredDataWithStatus(JSON.stringify(badTimestamp), createSampleData()).recovered).toBe(true)
+  })
+
+  it('enters recovery mode and keeps the raw payload in memory when RECOVERY_KEY write fails', () => {
+    const raw = '{broken-json'
+    localStorage.setItem(STORAGE_KEY, raw)
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new Error('quota exceeded')
+    })
+    try {
+      const result = loadDataWithStatus()
+      expect(result.recovered).toBe(true)
+      expect(result.recoveryRaw).toBe(raw)
+      expect(result.data.tasks.length).toBeGreaterThan(0)
+      expect(localStorage.getItem(RECOVERY_KEY)).toBeNull()
+    } finally {
+      setItemSpy.mockRestore()
+    }
   })
 })

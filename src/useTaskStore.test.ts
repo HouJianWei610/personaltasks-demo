@@ -50,7 +50,7 @@ function buildSeed(tasks: Task[], projects: AppData['projects'] = [], tags: AppD
 }
 
 describe('P0-3 cross-tab merge', () => {
-  it('applies a differently ordered remote snapshot once without writing back', () => {
+  it('merges a remote snapshot once and writes back local-only tasks when storage is stale', () => {
     const localTask = makeTask({ id: 'task_local', title: '本地任务', inToday: true })
     localStorage.setItem(STORAGE_KEY, JSON.stringify(buildSeed([localTask])))
     let renderCount = 0
@@ -58,22 +58,31 @@ describe('P0-3 cross-tab merge', () => {
       renderCount += 1
       return useTaskStore()
     })
-    const before = result.current.data
     const remoteTask = makeTask({ id: 'task_remote', title: '远端任务', inToday: true })
     const remote: AppData = {
-      ...before,
-      tasks: [remoteTask, ...before.tasks].reverse(),
-      projects: [...before.projects].reverse(),
-      tags: [...before.tags].reverse(),
+      ...buildSeed([remoteTask]),
+      projects: [...result.current.data.projects].reverse(),
+      tags: [...result.current.data.tags].reverse(),
     }
+    const remoteRaw = JSON.stringify(remote)
+    localStorage.setItem(STORAGE_KEY, remoteRaw)
     const rendersBefore = renderCount
     const setItemSpy = vi.spyOn(Storage.prototype, 'setItem')
     try {
       act(() => {
-        window.dispatchEvent(new StorageEvent('storage', { key: STORAGE_KEY, newValue: JSON.stringify(remote) }))
+        window.dispatchEvent(new StorageEvent('storage', { key: STORAGE_KEY, newValue: remoteRaw }))
       })
-      expect(setItemSpy).not.toHaveBeenCalled()
+      expect(setItemSpy).toHaveBeenCalledTimes(1)
       expect(result.current.data.tasks.some((task) => task.id === 'task_remote')).toBe(true)
+      expect(result.current.data.tasks.some((task) => task.id === 'task_local')).toBe(true)
+      const stored = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}') as AppData
+      expect(stored.tasks.map((task) => task.id).sort()).toEqual(['task_local', 'task_remote'])
+      expect(renderCount - rendersBefore).toBe(1)
+
+      act(() => {
+        window.dispatchEvent(new StorageEvent('storage', { key: STORAGE_KEY, newValue: remoteRaw }))
+      })
+      expect(setItemSpy).toHaveBeenCalledTimes(1)
       expect(renderCount - rendersBefore).toBe(1)
     } finally {
       setItemSpy.mockRestore()
@@ -206,8 +215,9 @@ describe('P0-3 cross-tab merge', () => {
     expect(merged.conflicts[0].remote.description).toBe('远端描述')
     expect(merged.data.taskConflicts).toHaveLength(1)
     const activeAfterMerge = merged.data.tasks.find((task) => task.id === 'task_diverge')
-    expect(activeAfterMerge?.title).toBe('本地标题')
-    expect(activeAfterMerge?.description).toBe('原描述')
+    expect(activeAfterMerge?.id).toBe('task_diverge')
+    expect(merged.data.taskConflicts?.[0].local.title).toBe('本地标题')
+    expect(merged.data.taskConflicts?.[0].remote.description).toBe('远端描述')
 
     localStorage.setItem(STORAGE_KEY, JSON.stringify(merged.data))
     const { result } = renderHook(() => useTaskStore())
@@ -218,6 +228,102 @@ describe('P0-3 cross-tab merge', () => {
     const resolved = result.current.data.tasks.find((task) => task.id === 'task_diverge')
     expect(resolved?.title).toBe('本地标题')
     expect(resolved?.version).toBe(3)
+  })
+
+  it('writes back local-only tasks from simultaneous tabs so both survive refresh', () => {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(buildSeed([])))
+    const tabA = renderHook(() => useTaskStore())
+    act(() => {
+      tabA.result.current.addTask({ title: '同时任务A' })
+    })
+    const taskB = makeTask({ id: 'task_b_simulated', title: '同时任务B' })
+    const staleRemoteRaw = JSON.stringify(buildSeed([taskB]))
+    localStorage.setItem(STORAGE_KEY, staleRemoteRaw)
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem')
+    try {
+      act(() => {
+        window.dispatchEvent(new StorageEvent('storage', { key: STORAGE_KEY, newValue: staleRemoteRaw }))
+      })
+      expect(setItemSpy).toHaveBeenCalledTimes(1)
+      expect(tabA.result.current.data.tasks.map((task) => task.title).sort()).toEqual(['同时任务A', '同时任务B'])
+      const stored = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}') as AppData
+      expect(stored.tasks.map((task) => task.title).sort()).toEqual(['同时任务A', '同时任务B'])
+
+      act(() => {
+        window.dispatchEvent(new StorageEvent('storage', { key: STORAGE_KEY, newValue: staleRemoteRaw }))
+      })
+      expect(setItemSpy).toHaveBeenCalledTimes(1)
+
+      tabA.unmount()
+      const refreshed = renderHook(() => useTaskStore())
+      expect(refreshed.result.current.data.tasks.map((task) => task.title).sort()).toEqual(['同时任务A', '同时任务B'])
+    } finally {
+      setItemSpy.mockRestore()
+    }
+  })
+
+  it('writes back conflicts and tombstones without looping when remote snapshots are stale', () => {
+    const local = makeTask({
+      id: 'task_conflict_writeback',
+      title: '本地标题',
+      description: '本地描述',
+      version: 2,
+      updatedAt: '2026-12-30T10:05:00.000Z',
+    })
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(buildSeed([local])))
+    const { result, unmount } = renderHook(() => useTaskStore())
+    const remote = { ...local, description: '远端描述', updatedAt: '2026-12-30T10:06:00.000Z' }
+    const remoteRaw = JSON.stringify(buildSeed([remote]))
+    localStorage.setItem(STORAGE_KEY, remoteRaw)
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem')
+    try {
+      act(() => {
+        window.dispatchEvent(new StorageEvent('storage', { key: STORAGE_KEY, newValue: remoteRaw }))
+      })
+      expect(setItemSpy).toHaveBeenCalledTimes(1)
+      let stored = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}') as AppData
+      expect(stored.taskConflicts).toHaveLength(1)
+      expect(result.current.data.taskConflicts).toHaveLength(1)
+
+      act(() => {
+        window.dispatchEvent(new StorageEvent('storage', { key: STORAGE_KEY, newValue: remoteRaw }))
+      })
+      expect(setItemSpy).toHaveBeenCalledTimes(1)
+      stored = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}') as AppData
+      expect(stored.taskConflicts).toHaveLength(1)
+      unmount()
+    } finally {
+      setItemSpy.mockRestore()
+    }
+
+    const projectId = 'project_tombstone_writeback'
+    const now = new Date().toISOString()
+    const project = { id: projectId, name: '墓碑项目', color: '#123456', createdAt: now }
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(buildSeed([], [project])))
+    const tombstoneTab = renderHook(() => useTaskStore())
+    act(() => {
+      tombstoneTab.result.current.removeProject(projectId)
+    })
+    const oldRemoteRaw = JSON.stringify(buildSeed([], [project]))
+    localStorage.setItem(STORAGE_KEY, oldRemoteRaw)
+    const tombstoneWriteSpy = vi.spyOn(Storage.prototype, 'setItem')
+    try {
+      act(() => {
+        window.dispatchEvent(new StorageEvent('storage', { key: STORAGE_KEY, newValue: oldRemoteRaw }))
+      })
+      expect(tombstoneWriteSpy).toHaveBeenCalledTimes(1)
+      const stored = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '{}') as AppData
+      expect(stored.projects.some((item) => item.id === projectId)).toBe(false)
+      expect(stored.projectTombstones?.some((item) => item.id === projectId)).toBe(true)
+
+      act(() => {
+        window.dispatchEvent(new StorageEvent('storage', { key: STORAGE_KEY, newValue: oldRemoteRaw }))
+      })
+      expect(tombstoneWriteSpy).toHaveBeenCalledTimes(1)
+    } finally {
+      tombstoneWriteSpy.mockRestore()
+      tombstoneTab.unmount()
+    }
   })
 })
 

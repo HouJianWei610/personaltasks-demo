@@ -178,6 +178,35 @@ describe('reminder delivery', () => {
     expect(completed?.reminders?.[0].status).toBe('cancelled')
   })
 
+  it('does not notify or mark sent when the reminder state cannot be committed', () => {
+    const { instances } = installNotification('granted')
+    const task = makeTask({ id: 'task_write_fail', title: '写入失败提醒', reminders: [makeReminder()] })
+    const raw = JSON.stringify(buildSeed([task]))
+    localStorage.setItem(STORAGE_KEY, raw)
+    const setItemSpy = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new Error('quota exceeded')
+    })
+    try {
+      const { result } = renderHook(() => useTaskStore())
+      expect(instances).toHaveLength(0)
+      expect(result.current.reminderNotices).toHaveLength(0)
+      const pending = result.current.data.tasks[0].reminders?.[0]
+      expect(pending?.status).toBe('pending')
+      expect(pending?.sentAt).toBeNull()
+      expect(localStorage.getItem(STORAGE_KEY)).toBe(raw)
+
+      setItemSpy.mockRestore()
+      act(() => {
+        result.current.checkReminders()
+      })
+      expect(instances).toHaveLength(1)
+      expect(result.current.reminderNotices).toHaveLength(1)
+      expect(result.current.data.tasks[0].reminders?.[0].status).toBe('sent')
+    } finally {
+      setItemSpy.mockRestore()
+    }
+  })
+
   it('cancels pending reminders on delete and restores them when deletion is undone', () => {
     const future = makeReminder({ remindAt: new Date(Date.now() + 60 * 60 * 1000).toISOString() })
     const task = makeTask({ id: 'task_delete_reminder', title: '删除取消提醒', reminders: [future] })
